@@ -18,7 +18,14 @@ Endpoint chinh:
     ->   { "answer": "...", "matches": [ {category, content, similarity}, ... ] }
 """
 
+import json
 import os
+import urllib.error
+import urllib.request
+
+from dotenv import find_dotenv, load_dotenv
+
+load_dotenv(find_dotenv(usecwd=True))
 
 import psycopg2
 from flask import Flask, jsonify, request
@@ -125,6 +132,177 @@ def build_answer(matches: list) -> str:
     return "\n\n".join(lines)
 
 
+def generate_llm_answer(
+    question: str,
+    matches: list,
+    api_key: str,
+    smalltalk_context: str = None,
+) -> str:
+    """Gọi Gemini để diễn đạt câu trả lời; dữ kiện pháp luật phải lấy từ SBERT."""
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+
+    if smalltalk_context:
+        context = smalltalk_context
+        prompt = (
+            "Bạn là Trợ lý AI tra cứu luật giao thông đường bộ Việt Nam. "
+            "Đây là câu hỏi giao tiếp hoặc hỏi về chức năng của website, không phải câu hỏi "
+            "yêu cầu xác định mức phạt. Hãy trả lời tự nhiên, thân thiện bằng tiếng Việt. "
+            "Chỉ giới thiệu các chức năng có trong Context; không tự nhận có chức năng khác.\n\n"
+            f"Context về hệ thống:\n{context}\n\n"
+            f"Câu hỏi: {question}"
+        )
+    else:
+        # Không đưa kết quả dưới ngưỡng vào Context để tránh Gemini dựa vào
+        # những đoạn luật không liên quan.
+        relevant_matches = [
+            m for m in matches
+            if m.get("content") and float(m.get("similarity", 0)) >= MIN_SIMILARITY
+        ]
+        context = "\n\n".join(
+            f"[Độ tương đồng truy xuất: {m['similarity']:.3f}] {m['content']}"
+            for m in relevant_matches
+        ) or "KHÔNG CÓ ĐOẠN DỮ LIỆU PHÁP LUẬT ĐẠT NGƯỠNG LIÊN QUAN."
+
+        prompt = (
+            "Bạn là trợ lý tra cứu pháp luật giao thông đường bộ Việt Nam. "
+            "Trả lời bằng tiếng Việt, rõ ràng, dễ hiểu. "
+            "Với câu hỏi về quy định, mức phạt, trừ điểm hoặc căn cứ pháp lý, "
+            "CHỈ sử dụng dữ kiện trong Context. Không dùng kiến thức nhớ sẵn để bổ sung "
+            "mức phạt, điều khoản hay ngày hiệu lực. "
+            "Nếu Context không có dữ liệu đạt ngưỡng hoặc không đủ để kết luận, "
+            "hãy nói rõ chưa tìm thấy đủ căn cứ trong cơ sở dữ liệu và đề nghị người dùng "
+            "mô tả rõ hành vi/phương tiện; tuyệt đối không bịa. "
+            "Không coi điểm tương đồng là phần trăm độ chính xác pháp lý.\n\n"
+            f"Context pháp luật đã truy xuất:\n{context}\n\n"
+            f"Câu hỏi: {question}"
+        )
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_name}:generateContent"
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "maxOutputTokens": 1024,
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        res_data = json.loads(resp.read().decode("utf-8"))
+
+    candidates = res_data.get("candidates") or []
+    if not candidates:
+        block_reason = res_data.get("promptFeedback", {}).get("blockReason")
+        if block_reason:
+            raise RuntimeError(f"Gemini từ chối yêu cầu: {block_reason}")
+        raise RuntimeError(f"Gemini không trả về candidates: {res_data}")
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    answer_text = "\n".join(
+        part.get("text", "") for part in parts if part.get("text")
+    ).strip()
+    if not answer_text:
+        finish_reason = candidates[0].get("finishReason", "không rõ")
+        raise RuntimeError(f"Gemini không trả về nội dung (finishReason={finish_reason}).")
+
+    return answer_text
+
+
+# ---------------------------------------------------------------------------
+# Trả lời sẵn cho các câu xã giao thông thường (chào hỏi, cảm ơn, hỏi bot là
+# ai...) thay vì đưa vào tìm kiếm vector - tránh việc SBERT "đoán bừa" ra 1
+# điều luật không liên quan chỉ vì cosine similarity tình cờ vượt ngưỡng.
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Trả lời sẵn cho các câu xã giao thông thường (chào hỏi, cảm ơn, hỏi bot là
+# ai, hỏi về chức năng website...) theo quy chuẩn Trợ lý AI Giao Thông
+# ---------------------------------------------------------------------------
+GREETINGS_EXACT = {
+    "alo", "chao", "chào", "hi", "hello", "hey",
+    "xin chao", "xin chào", "hi bot", "chao bot", "chào bot",
+    "hello bot", "chao ban", "chào bạn",
+}
+GREETINGS_PREFIX = (
+    "xin chào", "xin chao", "chào bạn", "chao ban",
+    "chào bot", "chao bot", "hi bot", "hello bot", "alo bot",
+)
+
+FUNCTION_QUERIES = (
+    "web nay lam duoc gi", "web này làm được gì",
+    "website nay lam duoc gi", "website này làm được gì",
+    "web co chuc nang gi", "web có chức năng gì",
+    "website co chuc nang gi", "website có chức năng gì",
+    "ban co chuc nang gi", "bạn có chức năng gì",
+    "ban lam duoc gi", "bạn làm được gì",
+    "bạn có thể làm gì", "ban co the lam gi",
+    "chuc nang cua web", "chức năng của web",
+    "chuc nang cua website", "chức năng của website",
+    "chuc nang", "chức năng",
+    "tinh nang", "tính năng",
+    "huong dan su dung", "hướng dẫn sử dụng",
+    "cach su dung", "cách sử dụng",
+    "huong dan", "hướng dẫn",
+)
+
+THANKS = ("cam on", "cảm ơn", "thanks", "thank you")
+BYE = ("tam biet", "tạm biệt", "bye", "goodbye")
+WHO_ARE_YOU = ("ban la ai", "bạn là ai", "may la ai", "mày là ai", "ai day", "ai đấy")
+
+
+def detect_smalltalk(question_raw: str):
+    """Trả về câu trả lời sẵn nếu câu hỏi là xã giao thông thường, hoặc
+    None nếu không khớp (lúc đó sẽ đi tiếp vào tìm kiếm vector như bình
+    thường)."""
+    q = question_raw.lower().strip().strip("!.,?~ ")
+
+    # 1. Hỏi về chức năng website / bot
+    if any(fq in q for fq in FUNCTION_QUERIES):
+        return (
+            "Hệ thống giúp bạn tra cứu nhanh luật giao thông mà không cần tài khoản. Bạn có thể sử dụng các chức năng sau:\n"
+            "- Nhập trực tiếp tình huống vi phạm vào khung chat để tôi tra cứu mức phạt.\n"
+            "- Xem mục **Mức phạt phổ biến** ở thanh công cụ để cập nhật nhanh các lỗi thường gặp (nồng độ cồn, tốc độ...).\n"
+            "- Xem mục **Văn bản pháp luật** để đọc toàn văn Nghị định 100, Nghị định 123 và các luật liên quan."
+        )
+
+    # 2. Chào hỏi
+    is_greeting_exact = q in GREETINGS_EXACT
+    is_greeting_start = any(q.startswith(prefix) for prefix in GREETINGS_PREFIX) and not any(
+        kw in q for kw in ("phạt", "phat", "bao nhiêu", "bao nhieu", "luật", "luat", "xe", "lỗi", "loi")
+    )
+    if is_greeting_exact or is_greeting_start:
+        return (
+            "Xin chào! Tôi là Trợ lý AI tra cứu luật giao thông. "
+            "Bạn đang cần kiểm tra mức phạt cho hành vi vi phạm nào (Ví dụ: vượt đèn đỏ ô tô, nồng độ cồn xe máy...)?"
+        )
+
+    # 3. Hỏi bot là ai
+    if any(w in q for w in WHO_ARE_YOU):
+        return (
+            "Tôi là Trợ lý AI Giao Thông, hệ thống tư vấn và tra cứu luật giao thông đường bộ Việt Nam "
+            "công khai, miễn phí cho người dân. Nhiệm vụ của tôi là giải đáp tình huống giao thông "
+            "và cung cấp mức phạt chính xác dựa trên các văn bản pháp luật hiện hành."
+        )
+
+    # 4. Cảm ơn & Tạm biệt
+    if any(t in q for t in THANKS):
+        return "Không có gì, rất vui được hỗ trợ bạn! Bạn có cần kiểm tra thêm mức phạt cho hành vi nào khác không?"
+    if q in BYE or any(b in q for b in BYE):
+        return "Tạm biệt bạn! Chúc bạn tham gia giao thông an toàn và vạn dặm bình an."
+
+    return None
+
+
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"})
@@ -138,13 +316,51 @@ def chat():
     if not question:
         return jsonify({"error": "Thiếu trường 'question' trong request."}), 400
 
-    try:
-        matches = search_similar(question)
-    except Exception as exc:  # noqa: BLE001
-        app.logger.exception("Lỗi khi truy vấn database")
-        return jsonify({"error": f"Lỗi truy vấn dữ liệu: {exc}"}), 500
+    # Câu xã giao/chức năng vẫn được Gemini diễn đạt, thay vì trả lời tĩnh
+    # ngay tại Flask. Các câu hỏi pháp luật vẫn phải qua SBERT trước.
+    smalltalk_context = detect_smalltalk(question)
+    if smalltalk_context:
+        matches = []
+    else:
+        try:
+            matches = search_similar(question)
+        except Exception as exc:  # noqa: BLE001
+            app.logger.exception("Lỗi khi truy vấn database")
+            return jsonify({"error": f"Lỗi truy vấn dữ liệu: {exc}"}), 500
 
-    answer = build_answer(matches)
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return jsonify({"error": "Thiếu biến môi trường GEMINI_API_KEY trong backend."}), 500
+
+    try:
+        app.logger.info(
+            "Gọi Gemini: model=%s, smalltalk=%s, matches=%d",
+            os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+            bool(smalltalk_context),
+            len(matches),
+        )
+        answer = generate_llm_answer(
+            question, matches, api_key, smalltalk_context=smalltalk_context
+        )
+    except urllib.error.HTTPError as exc:
+        err_msg = str(exc)
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            err_json = json.loads(err_body)
+            if "error" in err_json and "message" in err_json["error"]:
+                err_msg = f"{exc}: {err_json['error']['message']}"
+        except Exception:
+            pass
+        if api_key:
+            err_msg = err_msg.replace(api_key, "***")
+        app.logger.error("Lỗi khi gọi Gemini API: %s", err_msg)
+        return jsonify({"error": f"Lỗi khi gọi Gemini API: {err_msg}"}), 500
+    except Exception as exc:  # noqa: BLE001
+        err_msg = str(exc)
+        if api_key:
+            err_msg = err_msg.replace(api_key, "***")
+        app.logger.error("Lỗi khi gọi Gemini API: %s", err_msg)
+        return jsonify({"error": f"Lỗi khi gọi Gemini API: {err_msg}"}), 500
     return jsonify({"answer": answer, "matches": matches})
 
 

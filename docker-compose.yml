@@ -34,6 +34,9 @@ services:
       MIN_SIMILARITY: ${MIN_SIMILARITY:-0.45}
       KEYWORD_BUFF: ${KEYWORD_BUFF:-0.28}
       BUFF_SCORE_CAP: ${BUFF_SCORE_CAP:-0.98}
+      CANDIDATE_K: ${CANDIDATE_K:-50}
+      GEMINI_API_KEY: ${GEMINI_API_KEY}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
     volumes:
       - ./data:/app/data:ro
     ports:
