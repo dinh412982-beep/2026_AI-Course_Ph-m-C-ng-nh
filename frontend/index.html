@@ -240,6 +240,13 @@
 
   <script>
     const API_BASE_URL = window.CHATBOT_API_BASE_URL || "http://localhost:8000";
+    let chatSessionId = sessionStorage.getItem("chatbot_session_id");
+    if (!chatSessionId) {
+      chatSessionId = (window.crypto && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : `session-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      sessionStorage.setItem("chatbot_session_id", chatSessionId);
+    }
 
     const form = document.getElementById("chat-form");
     const input = document.getElementById("question-input");
@@ -378,9 +385,13 @@
         const res = await fetch(`${API_BASE_URL}/api/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ question }),
+          body: JSON.stringify({ question, session_id: chatSessionId }),
         });
         const data = await res.json();
+        if (data.session_id) {
+          chatSessionId = data.session_id;
+          sessionStorage.setItem("chatbot_session_id", chatSessionId);
+        }
         
         // Remove typing
         typingEl.remove();

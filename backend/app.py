@@ -20,8 +20,11 @@ Endpoint chinh:
 
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 
 from dotenv import find_dotenv, load_dotenv
 
@@ -53,6 +56,9 @@ BUFF_SCORE_CAP = float(os.environ.get("BUFF_SCORE_CAP", 0.98))
 # xep hang thap hon TOP_K ban dau -- day la cai tien tuy chon, khong bat
 # buoc phai bat.
 CANDIDATE_K = int(os.environ.get("CANDIDATE_K", TOP_K))
+MAX_TOOL_CALLS = int(os.environ.get("MAX_TOOL_CALLS", 4))
+MAX_HISTORY_TURNS = int(os.environ.get("MAX_HISTORY_TURNS", 10))
+MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", 500))
 
 STOP_WORDS = {"gì", "bị", "cho", "của", "với", "như", "tại", "vào", "để", "và", "hay"}
 
@@ -132,91 +138,220 @@ def build_answer(matches: list) -> str:
     return "\n\n".join(lines)
 
 
+_SESSION_LOCK = threading.Lock()
+_SESSIONS = {}
+
+
+def create_session_id():
+    import uuid
+    return str(uuid.uuid4())
+
+
+def get_session_history(session_id: str):
+    if not session_id:
+        return []
+    with _SESSION_LOCK:
+        state = _SESSIONS.get(session_id)
+        if state is None:
+            state = {"history": [], "updated_at": time.time()}
+            _SESSIONS[session_id] = state
+        state["history"] = state["history"][-MAX_HISTORY_TURNS:]
+        while len(_SESSIONS) > MAX_SESSIONS:
+            oldest = min(_SESSIONS, key=lambda key: _SESSIONS[key]["updated_at"])
+            _SESSIONS.pop(oldest, None)
+        return list(state["history"])
+
+
+def save_session_turn(session_id: str, question: str, answer: str):
+    if not session_id:
+        return
+    with _SESSION_LOCK:
+        state = _SESSIONS.setdefault(session_id, {"history": [], "updated_at": time.time()})
+        state["history"].append({"question": question, "answer": answer})
+        state["history"] = state["history"][-MAX_HISTORY_TURNS:]
+        state["updated_at"] = time.time()
+
+
+SEARCH_TOOL = {
+    "name": "search_similar",
+    "description": (
+        "Tra cứu dữ liệu pháp luật giao thông thật trong PostgreSQL/pgvector bằng "
+        "SBERT. Dùng cho câu hỏi mức phạt, hành vi vi phạm, xử phạt hoặc căn cứ pháp lý."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "Câu truy vấn đã hiểu ngữ cảnh."},
+            "top_k": {"type": "integer", "description": "Số điều luật muốn lấy, tối đa 5."},
+        },
+        "required": ["query"],
+    },
+}
+
+SYSTEM_INSTRUCTION = (
+    "Bạn là Trợ lý AI tra cứu luật giao thông đường bộ Việt Nam. "
+    "Có thể trò chuyện trực tiếp hoặc gọi công cụ search_similar. "
+    "Không tự bịa mức phạt, điều khoản, hình thức xử phạt hoặc căn cứ pháp lý. "
+    "Chỉ dùng dữ liệu pháp luật do công cụ trả về. "
+    "Chỉ sử dụng kết quả có similarity đạt ngưỡng MIN_SIMILARITY được công cụ gửi kèm. "
+    "Không coi similarity là phần trăm độ chính xác pháp lý. "
+    "Dùng lịch sử hội thoại để hiểu câu hỏi nối tiếp. "
+    "Nếu thiếu phương tiện hoặc hành vi cụ thể, hãy hỏi lại thay vì đoán. "
+    "Câu so sánh có thể gọi công cụ nhiều lần rồi tổng hợp. "
+    "Trả lời tự nhiên bằng tiếng Việt và trích dẫn điều, khoản có trong dữ liệu."
+)
+
+
+class LegalRetrievalError(RuntimeError):
+    pass
+
+
+def execute_search_tool(args: dict):
+    query = str(args.get("query") or "").strip()
+    if not query:
+        raise ValueError("Thiếu truy vấn tra cứu.")
+    try:
+        top_k = max(1, min(int(args.get("top_k", TOP_K)), 5))
+    except (TypeError, ValueError):
+        top_k = TOP_K
+    try:
+        matches = search_similar(query, top_k=top_k)
+    except Exception as exc:
+        raise LegalRetrievalError("Không thể truy xuất cơ sở dữ liệu pháp luật.") from exc
+    relevant = [
+        {
+            "category": item["category"],
+            "content": item["content"],
+            "similarity": item["similarity"],
+        }
+        for item in matches
+        if item["similarity"] >= MIN_SIMILARITY
+    ]
+    return {
+        "threshold": MIN_SIMILARITY,
+        "query_used": query,
+        "matches": relevant,
+        "retrieval_status": "found" if relevant else "insufficient",
+    }
+
+
+def gemini_api_error(exc: Exception):
+    if isinstance(exc, urllib.error.HTTPError):
+        status = exc.code
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            message = json.loads(body).get("error", {}).get("message", "")
+        except Exception:
+            message = ""
+        if status == 429:
+            return "Gemini API đã hết quota hoặc đang bị giới hạn tần suất. Vui lòng thử lại sau.", 429
+        if status in (401, 403):
+            return "Gemini API từ chối xác thực. Vui lòng kiểm tra GEMINI_API_KEY.", 502
+        if status == 400:
+            return "Gemini API không thể xử lý yêu cầu. Vui lòng thử lại.", 400
+        detail = f" Chi tiết: {message}" if message else ""
+        return f"Gemini API đang gặp lỗi (HTTP {status}).{detail}", 502
+    if isinstance(exc, TimeoutError):
+        return "Gemini API phản hồi quá chậm. Vui lòng thử lại.", 504
+    return f"Lỗi khi gọi Gemini API: {exc}", 500
+
+
+def generate_agent_answer(question: str, history: list, api_key: str):
+    model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_name}:generateContent"
+    )
+    contents = []
+    for turn in history:
+        contents.append({"role": "user", "parts": [{"text": turn["question"]}]})
+        contents.append({"role": "model", "parts": [{"text": turn["answer"]}]})
+    contents.append({"role": "user", "parts": [{"text": question}]})
+
+    all_matches = {}
+    tool_calls = 0
+
+    for _ in range(MAX_TOOL_CALLS + 1):
+        payload = {
+            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": contents,
+            "tools": [{"functionDeclarations": [SEARCH_TOOL]}],
+            "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            res_data = json.loads(resp.read().decode("utf-8"))
+
+        candidates = res_data.get("candidates") or []
+        if not candidates:
+            block_reason = res_data.get("promptFeedback", {}).get("blockReason")
+            if block_reason:
+                raise RuntimeError(f"Gemini từ chối yêu cầu: {block_reason}")
+            raise RuntimeError("Gemini không trả về candidates.")
+
+        candidate = candidates[0]
+        parts = (candidate.get("content") or {}).get("parts") or []
+        function_calls = [part["functionCall"] for part in parts if part.get("functionCall")]
+
+        if not function_calls:
+            answer_text = "\n".join(part.get("text", "") for part in parts if part.get("text")).strip()
+            if not answer_text:
+                raise RuntimeError(
+                    f"Gemini không trả về nội dung (finishReason={candidate.get('finishReason', 'không rõ')})."
+                )
+            return answer_text, list(all_matches.values())
+
+        if tool_calls >= MAX_TOOL_CALLS:
+            raise RuntimeError("Gemini đã yêu cầu gọi công cụ vượt giới hạn cho phép.")
+
+        contents.append({"role": "model", "parts": parts})
+        response_parts = []
+        for call in function_calls:
+            if tool_calls >= MAX_TOOL_CALLS:
+                break
+            tool_calls += 1
+            name = call.get("name")
+            args = call.get("args") or {}
+            if name != "search_similar":
+                tool_response = {
+                    "error": "Công cụ không được khai báo.",
+                    "matches": [],
+                    "retrieval_status": "denied",
+                }
+            else:
+                tool_response = execute_search_tool(args)
+                for match in tool_response["matches"]:
+                    all_matches[match["content"]] = match
+
+            response_parts.append({
+                "functionResponse": {
+                    "name": "search_similar",
+                    "response": tool_response,
+                }
+            })
+
+        if not response_parts:
+            raise RuntimeError("Gemini trả về functionCall không hợp lệ.")
+        contents.append({"role": "user", "parts": response_parts})
+
+    raise RuntimeError("Gemini không kết thúc sau vòng gọi công cụ.")
+
+
 def generate_llm_answer(
     question: str,
     matches: list,
     api_key: str,
     smalltalk_context: str = None,
 ) -> str:
-    """Gọi Gemini để diễn đạt câu trả lời; dữ kiện pháp luật phải lấy từ SBERT."""
-    model_name = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
-
-    if smalltalk_context:
-        context = smalltalk_context
-        prompt = (
-            "Bạn là Trợ lý AI tra cứu luật giao thông đường bộ Việt Nam. "
-            "Đây là câu hỏi giao tiếp hoặc hỏi về chức năng của website, không phải câu hỏi "
-            "yêu cầu xác định mức phạt. Hãy trả lời tự nhiên, thân thiện bằng tiếng Việt. "
-            "Chỉ giới thiệu các chức năng có trong Context; không tự nhận có chức năng khác.\n\n"
-            f"Context về hệ thống:\n{context}\n\n"
-            f"Câu hỏi: {question}"
-        )
-    else:
-        # Không đưa kết quả dưới ngưỡng vào Context để tránh Gemini dựa vào
-        # những đoạn luật không liên quan.
-        relevant_matches = [
-            m for m in matches
-            if m.get("content") and float(m.get("similarity", 0)) >= MIN_SIMILARITY
-        ]
-        context = "\n\n".join(
-            f"[Độ tương đồng truy xuất: {m['similarity']:.3f}] {m['content']}"
-            for m in relevant_matches
-        ) or "KHÔNG CÓ ĐOẠN DỮ LIỆU PHÁP LUẬT ĐẠT NGƯỠNG LIÊN QUAN."
-
-        prompt = (
-            "Bạn là trợ lý tra cứu pháp luật giao thông đường bộ Việt Nam. "
-            "Trả lời bằng tiếng Việt, rõ ràng, dễ hiểu. "
-            "Với câu hỏi về quy định, mức phạt, trừ điểm hoặc căn cứ pháp lý, "
-            "CHỈ sử dụng dữ kiện trong Context. Không dùng kiến thức nhớ sẵn để bổ sung "
-            "mức phạt, điều khoản hay ngày hiệu lực. "
-            "Nếu Context không có dữ liệu đạt ngưỡng hoặc không đủ để kết luận, "
-            "hãy nói rõ chưa tìm thấy đủ căn cứ trong cơ sở dữ liệu và đề nghị người dùng "
-            "mô tả rõ hành vi/phương tiện; tuyệt đối không bịa. "
-            "Không coi điểm tương đồng là phần trăm độ chính xác pháp lý.\n\n"
-            f"Context pháp luật đã truy xuất:\n{context}\n\n"
-            f"Câu hỏi: {question}"
-        )
-
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{model_name}:generateContent"
-    )
-    payload = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 1024,
-        },
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-        method="POST",
-    )
-
-    with urllib.request.urlopen(req, timeout=45) as resp:
-        res_data = json.loads(resp.read().decode("utf-8"))
-
-    candidates = res_data.get("candidates") or []
-    if not candidates:
-        block_reason = res_data.get("promptFeedback", {}).get("blockReason")
-        if block_reason:
-            raise RuntimeError(f"Gemini từ chối yêu cầu: {block_reason}")
-        raise RuntimeError(f"Gemini không trả về candidates: {res_data}")
-
-    parts = candidates[0].get("content", {}).get("parts", [])
-    answer_text = "\n".join(
-        part.get("text", "") for part in parts if part.get("text")
-    ).strip()
-    if not answer_text:
-        finish_reason = candidates[0].get("finishReason", "không rõ")
-        raise RuntimeError(f"Gemini không trả về nội dung (finishReason={finish_reason}).")
-
-    return answer_text
+    """Backward-compatible wrapper for the existing answer API."""
+    answer, _ = generate_agent_answer(question, [], api_key)
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -312,56 +447,55 @@ def health():
 def chat():
     payload = request.get_json(silent=True) or {}
     question = (payload.get("question") or "").strip()
+    session_id = str(payload.get("session_id") or "").strip()
+    if not session_id:
+        session_id = create_session_id()
 
     if not question:
-        return jsonify({"error": "Thiếu trường 'question' trong request."}), 400
-
-    # Câu xã giao/chức năng vẫn được Gemini diễn đạt, thay vì trả lời tĩnh
-    # ngay tại Flask. Các câu hỏi pháp luật vẫn phải qua SBERT trước.
-    smalltalk_context = detect_smalltalk(question)
-    if smalltalk_context:
-        matches = []
-    else:
-        try:
-            matches = search_similar(question)
-        except Exception as exc:  # noqa: BLE001
-            app.logger.exception("Lỗi khi truy vấn database")
-            return jsonify({"error": f"Lỗi truy vấn dữ liệu: {exc}"}), 500
+        return jsonify({
+            "error": "Thiếu trường 'question' trong request.",
+            "session_id": session_id,
+        }), 400
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return jsonify({"error": "Thiếu biến môi trường GEMINI_API_KEY trong backend."}), 500
+        return jsonify({
+            "error": "Thiếu biến môi trường GEMINI_API_KEY trong backend.",
+            "session_id": session_id,
+        }), 503
+
+    history = get_session_history(session_id)
 
     try:
         app.logger.info(
-            "Gọi Gemini: model=%s, smalltalk=%s, matches=%d",
+            "Gọi Gemini: model=%s, session=%s, history_turns=%d",
             os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
-            bool(smalltalk_context),
-            len(matches),
+            session_id[:8],
+            len(history),
         )
-        answer = generate_llm_answer(
-            question, matches, api_key, smalltalk_context=smalltalk_context
-        )
-    except urllib.error.HTTPError as exc:
-        err_msg = str(exc)
-        try:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            err_json = json.loads(err_body)
-            if "error" in err_json and "message" in err_json["error"]:
-                err_msg = f"{exc}: {err_json['error']['message']}"
-        except Exception:
-            pass
-        if api_key:
-            err_msg = err_msg.replace(api_key, "***")
-        app.logger.error("Lỗi khi gọi Gemini API: %s", err_msg)
-        return jsonify({"error": f"Lỗi khi gọi Gemini API: {err_msg}"}), 500
+        answer, matches = generate_agent_answer(question, history, api_key)
+    except LegalRetrievalError:
+        app.logger.exception("Lỗi truy xuất dữ liệu pháp luật")
+        return jsonify({
+            "error": "Không thể truy xuất cơ sở dữ liệu pháp luật lúc này. Không có kết quả pháp luật nào được tạo ra.",
+            "session_id": session_id,
+            "matches": [],
+        }), 503
+    except (urllib.error.HTTPError, TimeoutError, urllib.error.URLError) as exc:
+        err_msg, status = gemini_api_error(exc)
+        app.logger.error("Lỗi Gemini API: %s", err_msg)
+        return jsonify({"error": err_msg, "session_id": session_id, "matches": []}), status
     except Exception as exc:  # noqa: BLE001
         err_msg = str(exc)
-        if api_key:
-            err_msg = err_msg.replace(api_key, "***")
         app.logger.error("Lỗi khi gọi Gemini API: %s", err_msg)
-        return jsonify({"error": f"Lỗi khi gọi Gemini API: {err_msg}"}), 500
-    return jsonify({"answer": answer, "matches": matches})
+        return jsonify({
+            "error": f"Lỗi khi điều phối AI: {err_msg}",
+            "session_id": session_id,
+            "matches": [],
+        }), 500
+
+    save_session_turn(session_id, question, answer)
+    return jsonify({"answer": answer, "matches": matches, "session_id": session_id})
 
 
 if __name__ == "__main__":
